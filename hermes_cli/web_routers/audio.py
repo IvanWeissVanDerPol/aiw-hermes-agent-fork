@@ -20,6 +20,7 @@ from fastapi import APIRouter
 from hermes_cli.config_backend import ConfigBackendUnavailable
 from hermes_cli.dashboard_auth.native_http import grant_home_scope
 from hermes_cli.web_routers._common import client_error, http_failure
+from hermes_cli.web_upload_limit import multipart_upload_route, streamed_upload
 from hermes_cli.web_deps import late
 from hermes_cli.web_server_chat import _ws_auth_ok, _ws_request_is_allowed
 from hermes_cli.web_server_gateway import _read_dashboard_json_response, _split_text_for_speak_stream
@@ -50,6 +51,11 @@ _AUDIO_MIME_EXTENSIONS: dict[str, str] = {
     "audio/wave": ".wav", "audio/webm": ".webm", "audio/x-m4a": ".m4a", "audio/x-wav": ".wav",
     "video/webm": ".webm",
 }
+
+# The container extensions an uploaded recording may be stored under: the values of
+# ``_AUDIO_MIME_EXTENSIONS``. A client's filename names the real container (a voice note
+# declared ``audio/mp4`` is an ``.m4a``), so the filename outranks the declared type.
+_AUDIO_UPLOAD_EXTENSIONS = frozenset(_AUDIO_MIME_EXTENSIONS.values())
 
 _MAX_TRANSCRIPTION_UPLOAD_BYTES = 25 * 1024 * 1024
 
@@ -88,10 +94,60 @@ def _audio_extension_for_mime(mime_type: str) -> str:
     return _AUDIO_MIME_EXTENSIONS.get(normalized, ".webm")
 
 
-@router.post("/api/audio/transcribe")
+def _audio_extension_for_upload(upload) -> str:
+    """The container extension an uploaded recording is stored under.
+
+    The filename outranks the part's declared content type: a client that uploads a voice
+    note declares ``audio/mp4`` for an ``.m4a``, and the container is what the decoder reads.
+    A filename that names no known audio container falls back to the declared type.
+    """
+    declared = (upload.content_type or "").split(";", 1)[0].strip().lower()
+    extension = os.path.splitext(upload.filename or "")[1].lower()
+    if extension in _AUDIO_UPLOAD_EXTENSIONS:
+        return extension
+    if declared.startswith("audio/") or declared == "video/webm":
+        return _AUDIO_MIME_EXTENSIONS.get(declared, ".webm")
+    raise HTTPException(status_code=400, detail="Payload must be an audio recording")
+
+
+def _transcription_response(result: Dict[str, Any]) -> Dict[str, Any]:
+    """The response body of a transcription: the shared tail of both upload routes."""
+    if not result.get("success"):
+        err = result.get("error") or "Transcription failed"
+        # No speech detected is a normal outcome for VAD/continuous voice loops
+        # (re-listening on silence), not an error: return an empty transcript so
+        # the client quietly re-listens instead of showing a failure toast.
+        if "empty transcript" in err.lower():
+            return {"ok": True, "transcript": "", "provider": result.get("provider")}
+        raise HTTPException(status_code=400, detail=client_error(err))
+
+    return {
+        "ok": True, "transcript": str(result.get("transcript") or "").strip(),
+        "provider": result.get("provider"),
+    }
+
+
+async def _transcribe_audio_file(temp_path: str, profile: Optional[str]) -> Dict[str, Any]:
+    """Transcribe the recording staged at *temp_path* and shape the answer."""
+    try:
+        with http_failure("Desktop voice transcription failed", 500, "Transcription failed"):
+            # transcribe_recording (not raw transcribe_audio): filters Whisper
+            # hallucinations and maps provider "empty transcript" errors to a
+            # successful empty result — the live voice loop treats "" as silence
+            # and re-listens instead of surfacing a 400 on every quiet turn.
+            from speech.voice.mode import transcribe_recording
+
+            result = await _run_config_scoped(profile, lambda: transcribe_recording(temp_path))
+    finally:
+        _unlink_quietly(temp_path)
+
+    return _transcription_response(result)
+
+
 async def transcribe_audio_upload(
     payload: AudioTranscriptionRequest, profile: Optional[str] = None
 ):
+    """Transcribe a recording sent as the canonical JSON body (``data_url`` + ``mime_type``)."""
     data_url = (payload.data_url or "").strip()
     if not data_url.startswith("data:") or "," not in data_url:
         raise HTTPException(status_code=400, detail="Invalid audio payload")
@@ -122,33 +178,70 @@ async def transcribe_audio_upload(
                 prefix="hermes-desktop-voice-", suffix=_audio_extension_for_mime(mime_type),
                 delete=False,
             ) as tmp:
-                tmp.write(audio_bytes)
                 temp_path = tmp.name
+                tmp.write(audio_bytes)
+    except BaseException:
+        _unlink_quietly(temp_path)
+        raise
 
-            # transcribe_recording (not raw transcribe_audio): filters Whisper
-            # hallucinations and maps provider "empty transcript" errors to a
-            # successful empty result — the live voice loop treats "" as silence
-            # and re-listens instead of surfacing a 400 on every quiet turn.
-            from speech.voice.mode import transcribe_recording
+    return await _transcribe_audio_file(temp_path, profile)
 
-            result = await _run_config_scoped(profile, lambda: transcribe_recording(temp_path))
+
+def _fill_from_upload(upload, target) -> int:
+    """Copy an uploaded recording into *target* in chunks; never holds it whole in memory."""
+    written = 0
+    while True:
+        chunk = upload.file.read(1024 * 1024)
+        if not chunk:
+            return written
+        written += len(chunk)
+        if written > _MAX_TRANSCRIPTION_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="Audio recording is too large")
+        target.write(chunk)
+
+
+async def _transcribe_audio_multipart(request: Request) -> Dict[str, Any]:
+    """``/api/audio/transcribe`` with the recording as a multipart ``file`` part.
+
+    The mobile client uploads a voice note as multipart; the JSON body stays the canonical
+    contract, and both shapes reach the same transcription.
+    """
+    profile = request.query_params.get("profile")
+    temp_path = ""
+    try:
+        async with streamed_upload(
+            request, _MAX_TRANSCRIPTION_UPLOAD_BYTES, "Audio recording is too large",
+        ) as upload:
+            extension = _audio_extension_for_upload(upload)
+
+            # The copy is disk I/O: keep it off the event loop.
+            def _stage():
+                path = ""
+                try:
+                    with tempfile.NamedTemporaryFile(
+                        prefix="hermes-desktop-voice-", suffix=extension, delete=False,
+                    ) as tmp:
+                        path = tmp.name
+                        written = _fill_from_upload(upload, tmp)
+                    return path, written
+                except BaseException:
+                    _unlink_quietly(path)
+                    raise
+
+            temp_path, written = await asyncio.to_thread(_stage)
+
+        if not written:
+            raise HTTPException(status_code=400, detail="Audio recording is empty")
+
+        return await _transcribe_audio_file(temp_path, profile)
     finally:
-        if temp_path:
-            _unlink_quietly(temp_path)
+        # _transcribe_audio_file unlinks the file it transcribed; this covers the
+        # paths that never reached it.
+        _unlink_quietly(temp_path)
 
-    if not result.get("success"):
-        err = result.get("error") or "Transcription failed"
-        # No speech detected is a normal outcome for VAD/continuous voice loops
-        # (re-listening on silence), not an error: return an empty transcript so
-        # the client quietly re-listens instead of showing a failure toast.
-        if "empty transcript" in err.lower():
-            return {"ok": True, "transcript": "", "provider": result.get("provider")}
-        raise HTTPException(status_code=400, detail=client_error(err))
 
-    return {
-        "ok": True, "transcript": str(result.get("transcript") or "").strip(),
-        "provider": result.get("provider"),
-    }
+router.add_api_route("/api/audio/transcribe", transcribe_audio_upload, methods=["POST"],
+                     route_class_override=multipart_upload_route(_transcribe_audio_multipart))
 
 
 @router.get("/api/audio/voice-config")
